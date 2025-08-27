@@ -6,23 +6,23 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::task::{Context, Poll};
 
-use futures_util::{FutureExt, StreamExt};
 use futures_util::future::{BoxFuture, OptionFuture};
 use futures_util::stream::FuturesUnordered;
+use futures_util::{FutureExt, StreamExt};
 use reqwest::Request;
 use tokio::fs::File;
 use tokio::sync;
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
-use crate::{chunk_item::ChunkItem, ChunkIterator, ChunkRange, DownloadError};
-use crate::{DownloadedLenChangeNotify, DownloadingEndCause};
+use crate::{ChunkIterator, ChunkRange, DownloadError, chunk_item::ChunkItem};
+use crate::{DownloadedLenChangeNotify, DownloadingEndCause, RemainingChunks};
 
 #[allow(dead_code)]
 #[cfg_attr(
-feature = "async-graphql",
-derive(async_graphql::SimpleObject),
-graphql(complex)
+    feature = "async-graphql",
+    derive(async_graphql::SimpleObject),
+    graphql(complex)
 )]
 pub struct ChunksInfo {
     finished_chunks: Vec<ChunkRange>,
@@ -76,7 +76,8 @@ impl ChunkManager {
         &self,
         connection_count: NonZeroU8,
     ) -> Result<(), sync::watch::error::SendError<u8>> {
-        self.download_connection_count_sender.send(connection_count.get())
+        self.download_connection_count_sender
+            .send(connection_count.get())
     }
 
     pub fn change_chunk_size(&self, chunk_size: NonZeroUsize) {
@@ -96,7 +97,7 @@ impl ChunkManager {
         let mut req = Request::new(request.method().clone(), request.url().clone());
         *req.headers_mut() = request.headers().clone();
         *req.version_mut() = request.version();
-        *req.timeout_mut() = request.timeout().map(Clone::clone);
+        *req.timeout_mut() = request.timeout().copied();
         Box::new(req)
     }
 
@@ -105,8 +106,9 @@ impl ChunkManager {
         file: File,
         request: Box<Request>,
         downloaded_len_receiver: Option<Arc<dyn DownloadedLenChangeNotify>>,
-        #[cfg(feature = "breakpoint-resume")]
-        breakpoint_resume: Option<Arc<crate::BreakpointResume>>,
+        #[cfg(feature = "breakpoint-resume")] breakpoint_resume: Option<
+            Arc<crate::BreakpointResume>,
+        >,
     ) -> Result<DownloadingEndCause, DownloadError> {
         enum RunFuture<'a> {
             DownloadConnectionCountChanged(BoxFuture<'a, (sync::watch::Receiver<u8>, u8)>),
@@ -134,46 +136,40 @@ impl ChunkManager {
             fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
                 match self.get_mut() {
                     RunFuture::DownloadConnectionCountChanged(future) => {
-                        future.poll_unpin(cx).map(|r| RunFutureResult::DownloadConnectionCountChanged {
-                            receiver: r.0,
-                            download_connection_count: r.1,
+                        future.poll_unpin(cx).map(|r| {
+                            RunFutureResult::DownloadConnectionCountChanged {
+                                receiver: r.0,
+                                download_connection_count: r.1,
+                            }
                         })
                     }
                     RunFuture::ChunkDownloadEnd {
                         future,
-                        chunk_index
-                    } => {
-                        future.poll_unpin(cx).map(|result| RunFutureResult::ChunkDownloadEnd {
-                            chunk_index: chunk_index.clone(),
+                        chunk_index,
+                    } => future
+                        .poll_unpin(cx)
+                        .map(|result| RunFutureResult::ChunkDownloadEnd {
+                            chunk_index: *chunk_index,
                             result,
-                        })
-                    }
+                        }),
                 }
             }
         }
 
         let mut futures_unordered = FuturesUnordered::new();
 
-
         let file = Arc::new(Mutex::new(file));
         let download_next_chunk = || async {
-            match self
-                .download_next_chunk(
-                    file.clone(),
-                    downloaded_len_receiver.clone(),
-                    Self::clone_request(&request),
-                )
-                .await {
-                None => {
-                    None
-                }
-                Some((chunk_index, future)) => {
-                    Some(RunFuture::ChunkDownloadEnd {
-                        chunk_index,
-                        future: future.boxed(),
-                    })
-                }
-            }
+            self.download_next_chunk(
+                file.clone(),
+                downloaded_len_receiver.clone(),
+                Self::clone_request(&request),
+            )
+            .await
+            .map(|(chunk_index, future)| RunFuture::ChunkDownloadEnd {
+                chunk_index,
+                future: future.boxed(),
+            })
         };
         match download_next_chunk().await {
             None => {
@@ -181,7 +177,7 @@ impl ChunkManager {
                 tracing::trace!("No Chunk!");
                 return Ok(DownloadingEndCause::DownloadFinished);
             }
-            Some(future) => futures_unordered.push(future)
+            Some(future) => futures_unordered.push(future),
         }
 
         let mut is_iter_finished = false;
@@ -191,7 +187,7 @@ impl ChunkManager {
                     is_iter_finished = true;
                     break;
                 }
-                Some(future) => futures_unordered.push(future)
+                Some(future) => futures_unordered.push(future),
             }
         }
         futures_unordered.push(RunFuture::DownloadConnectionCountChanged({
@@ -200,28 +196,30 @@ impl ChunkManager {
                 let _ = receiver.changed().await;
                 let i = *receiver.borrow();
                 (receiver, i)
-            }.boxed()
+            }
+            .boxed()
         }));
 
         #[cfg(feature = "breakpoint-resume")]
-            let save_data = || async {
+        let save_data = || async {
             if let Some(notifies) = breakpoint_resume.as_ref() {
                 #[cfg(feature = "tracing")]
-                    let span = tracing::info_span!("Archive Data");
+                let span = tracing::info_span!("Archive Data");
                 #[cfg(feature = "tracing")]
-                    let _ = span.enter();
+                let _ = span.enter();
                 let notified = notifies.archive_complete_notify.notified();
                 notifies.data_archive_notify.notify_one();
                 notified.await;
             }
         };
 
-        let mut result = Result::<DownloadingEndCause, DownloadError>::Ok(DownloadingEndCause::DownloadFinished);
+        let mut result =
+            Result::<DownloadingEndCause, DownloadError>::Ok(DownloadingEndCause::DownloadFinished);
         while let Some(future_result) = futures_unordered.next().await {
             match future_result {
                 RunFutureResult::DownloadConnectionCountChanged {
                     download_connection_count,
-                    mut receiver
+                    mut receiver,
                 } => {
                     if download_connection_count == 0 {
                         continue;
@@ -238,7 +236,7 @@ impl ChunkManager {
                                     is_iter_finished = true;
                                     break;
                                 }
-                                Some(future) => futures_unordered.push(future)
+                                Some(future) => futures_unordered.push(future),
                             }
                         }
                     } else {
@@ -246,15 +244,18 @@ impl ChunkManager {
                             .store(diff.unsigned_abs() as u8, Ordering::SeqCst);
                     }
 
-                    futures_unordered.push(RunFuture::DownloadConnectionCountChanged(async move {
-                        let _ = receiver.changed().await;
-                        let i = *receiver.borrow();
-                        (receiver, i)
-                    }.boxed()))
+                    futures_unordered.push(RunFuture::DownloadConnectionCountChanged(
+                        async move {
+                            let _ = receiver.changed().await;
+                            let i = *receiver.borrow();
+                            (receiver, i)
+                        }
+                        .boxed(),
+                    ))
                 }
                 RunFutureResult::ChunkDownloadEnd {
                     chunk_index,
-                    result: Ok(DownloadingEndCause::DownloadFinished)
+                    result: Ok(DownloadingEndCause::DownloadFinished),
                 } => {
                     let (downloading_chunk_count, _) = self.remove_chunk(chunk_index).await;
 
@@ -280,7 +281,7 @@ impl ChunkManager {
                                     break;
                                 }
                             }
-                            Some(future) => futures_unordered.push(future)
+                            Some(future) => futures_unordered.push(future),
                         }
                     } else {
                         self.superfluities_connection_count
@@ -288,15 +289,13 @@ impl ChunkManager {
                     }
                 }
                 RunFutureResult::ChunkDownloadEnd {
-                    result: Err(err),
-                    ..
+                    result: Err(err), ..
                 } => {
                     // 只记录第一个错误
-                    if matches!(result,Ok(DownloadingEndCause::DownloadFinished)) {
+                    if matches!(result, Ok(DownloadingEndCause::DownloadFinished)) {
                         result = Err(err);
                         // 取消监听 连接数 的更改
-                        let _ =
-                            self.download_connection_count_sender.send(0);
+                        let _ = self.download_connection_count_sender.send(0);
                         // 取消其他的 Chunk 下载
                         self.cancel_token.cancel();
                     }
@@ -305,17 +304,16 @@ impl ChunkManager {
                     result: Ok(DownloadingEndCause::Cancelled),
                     ..
                 } => {
-                    if matches!(result,Ok(DownloadingEndCause::DownloadFinished)) {
+                    if matches!(result, Ok(DownloadingEndCause::DownloadFinished)) {
                         result = Ok(DownloadingEndCause::Cancelled);
                         // 取消监听 连接数 的更改
-                        let _ =
-                            self.download_connection_count_sender.send(0);
+                        let _ = self.download_connection_count_sender.send(0);
                     }
                 }
             }
         }
         // 如果没有完成，怎保存进度
-        if !matches!(result,Ok(DownloadingEndCause::DownloadFinished)) {
+        if !matches!(result, Ok(DownloadingEndCause::DownloadFinished)) {
             #[cfg(feature = "breakpoint-resume")]
             save_data().await;
         }
@@ -336,6 +334,11 @@ impl ChunkManager {
             .collect();
         downloading_chunks.sort_by(|a, b| a.chunk_info.range.start.cmp(&b.chunk_info.range.start));
         downloading_chunks
+    }
+
+    pub async fn get_remaining_chunks(&self) -> RemainingChunks {
+        let guard = self.chunk_iterator.data.read();
+        guard.remaining.clone()
     }
 
     pub async fn get_chunks_info(&self) -> ChunksInfo {
@@ -388,7 +391,10 @@ impl ChunkManager {
         file: Arc<Mutex<File>>,
         downloaded_len_receiver: Option<Arc<dyn DownloadedLenChangeNotify>>,
         request: Box<Request>,
-    ) -> Option<(usize, impl Future<Output=Result<DownloadingEndCause, DownloadError>>)> {
+    ) -> Option<(
+        usize,
+        impl Future<Output = Result<DownloadingEndCause, DownloadError>>,
+    )> {
         if let Some(chunk_info) = self.chunk_iterator.next() {
             let chunk_item = Arc::new(ChunkItem::new(
                 chunk_info,
@@ -398,10 +404,17 @@ impl ChunkManager {
                 self.etag.clone(),
             ));
             self.insert_chunk(chunk_item.clone()).await;
-            Some((chunk_item.chunk_info.index, chunk_item.download_chunk(request, self.retry_count, Some(LenChangedNotify {
-                notify: downloaded_len_receiver,
-                downloaded_len_sender: self.downloaded_len_sender.clone(),
-            }))))
+            Some((
+                chunk_item.chunk_info.index,
+                chunk_item.download_chunk(
+                    request,
+                    self.retry_count,
+                    Some(LenChangedNotify {
+                        notify: downloaded_len_receiver,
+                        downloaded_len_sender: self.downloaded_len_sender.clone(),
+                    }),
+                ),
+            ))
         } else {
             None
         }
@@ -414,9 +427,8 @@ pub struct LenChangedNotify {
 }
 
 impl DownloadedLenChangeNotify for LenChangedNotify {
-    fn receive_len(&self, len: usize) -> OptionFuture<BoxFuture<()>> {
-        self.downloaded_len_sender
-            .send_modify(|n| *n += len as u64);
+    fn receive_len(&self, len: usize) -> OptionFuture<BoxFuture<'_, ()>> {
+        self.downloaded_len_sender.send_modify(|n| *n += len as u64);
         if let Some(notify) = self.notify.as_ref() {
             notify.receive_len(len)
         } else {
@@ -424,7 +436,6 @@ impl DownloadedLenChangeNotify for LenChangedNotify {
         }
     }
 }
-
 
 #[cfg(feature = "async-graphql")]
 pub struct DownloadChunkObject(pub Arc<ChunkItem>);
