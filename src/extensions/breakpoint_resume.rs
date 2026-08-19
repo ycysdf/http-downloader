@@ -9,7 +9,7 @@ use futures_util::future::{BoxFuture};
 use futures_util::FutureExt;
 use tokio::{select, sync};
 
-use crate::{BreakpointResume, ChunkInfo, ChunkRange, DownloadArchiveData, DownloaderWrapper, DownloadExtensionBuilder, DownloadFuture, DownloadingState, DownloadStartError, DownloadWay, HttpDownloadConfig, HttpFileDownloader};
+use crate::{BreakpointResume, ChunkInfo, ChunkRange, DownloadArchiveData, DownloaderWrapper, DownloadExtensionBuilder, DownloadFuture, DownloadingEndCause, DownloadingState, DownloadStartError, DownloadWay, HttpDownloadConfig, HttpFileDownloader};
 use crate::exclusive::Exclusive;
 
 pub enum FileSave {
@@ -50,7 +50,9 @@ impl<T: DownloadDataArchiverBuilder> DownloadBreakpointResumeExtension<T> {
 pub trait DownloadDataArchiver: Send + Sync + 'static {
     fn save(&self, data: Box<DownloadArchiveData>) -> BoxFuture<'static,Result<()>>;
     fn load(&self) -> BoxFuture<'static,Result<Option<Box<DownloadArchiveData>>>>;
-    fn clear(&self){}
+    fn clear(&self) -> BoxFuture<'static,Result<()>> {
+        futures_util::future::ready(Ok(())).boxed()
+    }
 }
 
 pub trait DownloadDataArchiverBuilder {
@@ -169,15 +171,19 @@ impl<T: DownloadDataArchiverBuilder + 'static> DownloaderWrapper for DownloadBre
             }
         };
 
-        // let download_archiver = self.download_archiver.clone();
+        let download_archiver = self.download_archiver.clone();
         #[allow(clippy::collapsible_match)]
         Ok(async move {
-            select! {
+            let result = select! {
                 r = future => {r},
                 r = download_future => {
                     r
                 }
+            };
+            if let Ok(DownloadingEndCause::DownloadFinished) = &result {
+                let _ = download_archiver.clear().await;
             }
+            result
         }
             .boxed())
     }
