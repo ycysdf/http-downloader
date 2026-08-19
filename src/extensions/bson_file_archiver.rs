@@ -72,4 +72,14 @@ impl DownloadDataArchiver for BsonFileArchiver {
             Ok(Some(Box::new(data)))
         }.boxed()
     }
+
+    fn clear(&self) -> BoxFuture<'static, anyhow::Result<()>> {
+        let archive_file_path = self.archive_file_path.clone();
+        async move {
+            if archive_file_path.exists() {
+                tokio::fs::remove_file(&archive_file_path).await?;
+            }
+            Ok(())
+        }.boxed()
+    }
 }
